@@ -1,0 +1,6 @@
+{
+  "name": "TradeVault Bot",
+  "description": "Persistent multi-exchange crypto trading bot with device power-cycle tracking, network diagnostics, live RSI/strategy scanner, and memory-aware command chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
