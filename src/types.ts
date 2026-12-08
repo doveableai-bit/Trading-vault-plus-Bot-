@@ -58,6 +58,8 @@ export interface Order {
   mode: OrderMode;
   state: OrderState;
   entry: EntryType;
+  timeframe: string;
+  strategyName?: string;
   limitPrice: number;
   rsiBelow: number;
   perUsdt: number;
@@ -162,7 +164,28 @@ export interface StrategyMatchRow {
   kind: 'live' | 'potential' | 'watch';
 }
 
+export interface GeminiStrategyRow {
+  symbol: string;
+  exchange: ExchangeId;
+  price: number;
+  chgPct?: number;
+  strategy: string;
+  strategyScript?: string;
+  strategyText: string;
+  timeframe: '5m' | '15m' | '30m' | '1h' | '4h' | '1d';
+  rsi: number | null;
+  trend: 'Uptrend' | 'Downtrend' | 'Consolidation';
+  momentum: string;
+  signal: 'BUY NOW' | 'SELL' | 'WATCH' | 'HOLD';
+  stage: string;
+  conditions: string;
+  suggestedTargetPct: number;
+  suggestedStopPct: number;
+  source?: 'local' | 'gemini';
+}
+
 export interface BotStateResponse {
+  mode: OrderMode;
   orders: Order[];
   accounts: ExchangeAccount[];
   chat: ChatMessage[];

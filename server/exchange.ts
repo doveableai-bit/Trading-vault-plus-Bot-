@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { ExchangeId, Order, ScannerRow, StrategyMatchRow } from '../src/types.ts';
+import type { ExchangeId, GeminiStrategyRow, Order, ScannerRow, StrategyMatchRow } from '../src/types.ts';
 import type { StoredExchangeAccount } from './storage.ts';
 import { addOrderNote, recordNetworkDown, recordNetworkRestored } from './storage.ts';
 
@@ -673,13 +673,15 @@ export async function scanMarketsDetailed(
       .slice(0, topN);
   }
 
-  const rows: ScannerRow[] = [];
+  const orderedRows: (ScannerRow | null)[] = new Array(candidates.length).fill(null);
   const strategyRows: StrategyMatchRow[] = [];
+  const batchSize = exchange === 'okx' ? 4 : topN > 80 ? 12 : 6;
 
-  for (let i = 0; i < candidates.length; i += 5) {
-    const batch = candidates.slice(i, i + 5);
+  for (let i = 0; i < candidates.length; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize);
     await Promise.all(
-      batch.map(async (c) => {
+      batch.map(async (c, bIdx) => {
+        const idx = i + bIdx;
         try {
           const [k15, k30, k1h, k4h, k1d] = await Promise.all([
             fetchKlines(exchange, c.symbol, '15m', 100),
@@ -713,7 +715,7 @@ export async function scanMarketsDetailed(
           strategyRows.push(...matches);
 
           const primaryMatch = matches.find((m) => m.strat !== 'VSA') || matches[0];
-          rows.push({
+          orderedRows[idx] = {
             symbol: c.symbol,
             exchange,
             price: c.price,
@@ -734,9 +736,9 @@ export async function scanMarketsDetailed(
                 : primaryMatch?.trig === 'WATCH' || primaryMatch?.trig === 'WARNING'
                 ? 'WATCH'
                 : 'NEUTRAL',
-          });
+          };
         } catch {
-          rows.push({
+          orderedRows[idx] = {
             symbol: c.symbol,
             exchange,
             price: c.price,
@@ -750,18 +752,216 @@ export async function scanMarketsDetailed(
             strategy: 'Unavailable',
             stage: 'Data timeout',
             signal: 'NEUTRAL',
-          });
+          };
         }
       })
     );
   }
 
+  const rows = orderedRows.filter((r): r is ScannerRow => r !== null);
   return { rows, strategyRows };
 }
 
 export async function scanTopMarkets(exchange: ExchangeId = 'binance', topN = 20): Promise<ScannerRow[]> {
   const { rows } = await scanMarketsDetailed(exchange, topN);
   return rows;
+}
+
+export async function generateLocalOtherStrategies(
+  exchange: ExchangeId = 'binance',
+  topN = 20
+): Promise<{ rows: GeminiStrategyRow[]; updatedAt: string }> {
+  const { rows: marketRows } = await scanMarketsDetailed(exchange, topN);
+  const valid = marketRows.filter((r) => r.price > 0 && (r.rsi15m !== null || r.rsi1h !== null));
+
+  const out: GeminiStrategyRow[] = [];
+
+  for (const r of valid) {
+    const r15 = r.rsi15m;
+    const r1h = r.rsi1h;
+    const r4h = r.rsi4h;
+    const r1d = r.rsi1d;
+    const momText =
+      r.chgPct >= 2
+        ? `Strong +${r.chgPct}% 24h`
+        : r.chgPct >= 0
+        ? `Positive +${r.chgPct}% 24h`
+        : r.chgPct <= -3
+        ? `Heavy Dip ${r.chgPct}%`
+        : `Pullback ${r.chgPct}%`;
+
+    if (r15 !== null && r15 <= 38 && (r.trend !== 'Downtrend' || r15 <= 28)) {
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: 'RSI Oversold Bounce',
+        strategyScript: 'IF RSI(15m) <= 38 AND Not Deep Crash -> BUY NOW (TP 1.4%, SL 0.9%)',
+        strategyText: `${r.symbol} ka 15m RSI ${r15} oversold zone mein hai — quick bounce scalp ke liye abhi BUY NOW setup active hai.`,
+        timeframe: '15m',
+        rsi: r15,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'BUY NOW',
+        stage: 'Oversold Entry Ready',
+        conditions: `15m RSI ${r15} <= 38 near short-term support. Target 1.4%, SL 0.9%.`,
+        suggestedTargetPct: 1.4,
+        suggestedStopPct: 0.9,
+        source: 'local',
+      });
+      continue;
+    }
+
+    if ((r15 !== null && r15 >= 68) || (r1h !== null && r1h >= 68)) {
+      const use15 = r15 !== null && r15 >= 68;
+      const rsiVal = use15 ? r15! : r1h!;
+      const tf: GeminiStrategyRow['timeframe'] = use15 ? '15m' : '1h';
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: 'Overbought Take-Profit',
+        strategyScript: `IF RSI(${tf}) >= 68 -> SELL / Book Profit (Avoid New Buy)`,
+        strategyText: `${r.symbol} ka ${tf} RSI ${rsiVal} overbought zone mein pohanch gaya hai — profit book (SELL) karein aur naya buy avoid karein.`,
+        timeframe: tf,
+        rsi: rsiVal,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'SELL',
+        stage: 'Overbought Zone',
+        conditions: `${tf} RSI ${rsiVal} >= 68. Existing holding par profit lock karein.`,
+        suggestedTargetPct: 1.0,
+        suggestedStopPct: 0.8,
+        source: 'local',
+      });
+      continue;
+    }
+
+    if (r.trend === 'Uptrend' && r1h !== null && r1h >= 38 && r1h <= 55) {
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: 'EMA Uptrend Pullback',
+        strategyScript: 'IF 1H Trend == Uptrend AND 38 <= RSI(1h) <= 55 -> BUY NOW (TP 2.2%, SL 1.2%)',
+        strategyText: `${r.symbol} Uptrend mein hai aur 1H RSI ${r1h} healthy pullback zone mein hai — trend continuation par BUY NOW best hai.`,
+        timeframe: '1h',
+        rsi: r1h,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'BUY NOW',
+        stage: 'Trend Pullback Entry',
+        conditions: `1H Uptrend intact with RSI ${r1h}. Suggested TP 2.2%, SL 1.2%.`,
+        suggestedTargetPct: 2.2,
+        suggestedStopPct: 1.2,
+        source: 'local',
+      });
+      continue;
+    }
+
+    if (r4h !== null && r1h !== null && r4h >= 46 && r4h <= 62 && r1h >= 45 && r1h <= 61 && r.chgPct >= 0.8) {
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: 'Multi-TF Momentum Sync',
+        strategyScript: 'IF 45 <= RSI(1h,4h) <= 62 AND 24h Chg >= +0.8% -> BUY NOW (TP 3.2%, SL 1.6%)',
+        strategyText: `1H RSI (${r1h}) aur 4H RSI (${r4h}) dono bullish zone mein align hain — ${r.chgPct}% momentum ke sath 4H swing BUY NOW.`,
+        timeframe: '4h',
+        rsi: r4h,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'BUY NOW',
+        stage: 'Multi-TF Aligned',
+        conditions: `4H swing alignment confirmed (1H ${r1h} / 4H ${r4h}). TP 3.2%, SL 1.6%.`,
+        suggestedTargetPct: 3.2,
+        suggestedStopPct: 1.6,
+        source: 'local',
+      });
+      continue;
+    }
+
+    if (r.trend === 'Consolidation' && r15 !== null && r15 > 38 && r15 <= 47) {
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: 'Range Support Scalp',
+        strategyScript: 'IF Consolidation AND 38 < RSI(15m) <= 47 -> BUY NOW (TP 1.2%, SL 0.8%)',
+        strategyText: `Market Consolidation mein hai aur 15m RSI ${r15} lower range mein hai — chote 1.2% target scalping ke liye BUY NOW.`,
+        timeframe: '15m',
+        rsi: r15,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'BUY NOW',
+        stage: 'Range Scalp Ready',
+        conditions: `Consolidation lower band (15m RSI ${r15}). Quick TP 1.2%, SL 0.8%.`,
+        suggestedTargetPct: 1.2,
+        suggestedStopPct: 0.8,
+        source: 'local',
+      });
+      continue;
+    }
+
+    if (r1d !== null && r.trend === 'Uptrend' && r1d >= 45 && r1d <= 63) {
+      out.push({
+        symbol: r.symbol,
+        exchange,
+        price: r.price,
+        chgPct: r.chgPct,
+        strategy: '1D Trend Continuation',
+        strategyScript: 'IF 1H Uptrend AND 45 <= RSI(1d) <= 63 -> HOLD / Swing Accumulation',
+        strategyText: `Daily RSI ${r1d} healthy bullish range mein hai — agar entry pehle se hai to 1D swing target ke liye HOLD karein.`,
+        timeframe: '1d',
+        rsi: r1d,
+        trend: r.trend,
+        momentum: momText,
+        signal: 'HOLD',
+        stage: 'Daily Swing Hold',
+        conditions: `1D RSI ${r1d} balanced; wait for 1H dip (<50) to add new position.`,
+        suggestedTargetPct: 4.5,
+        suggestedStopPct: 2.2,
+        source: 'local',
+      });
+      continue;
+    }
+
+    const watchRsi = r1h ?? r15;
+    out.push({
+      symbol: r.symbol,
+      exchange,
+      price: r.price,
+      chgPct: r.chgPct,
+      strategy: 'Dip Trigger Watchlist',
+      strategyScript: 'WAIT UNTIL RSI(30m/1h) <= 42 THEN BUY | Else Stay Neutral',
+      strategyText: `Abhi ${r.symbol} neutral zone (RSI ${watchRsi ?? '—'}) mein hai — RSI 42 ke neeche aane par 30m/1h par buy karein.`,
+      timeframe: '30m',
+      rsi: watchRsi,
+      trend: r.trend,
+      momentum: momText,
+      signal: 'WATCH',
+      stage: 'Waiting for Dip',
+      conditions: `Current RSI ${watchRsi ?? '—'}. Signal bot order lagane ke liye RSI < 40 set kar sakte hain.`,
+      suggestedTargetPct: 1.8,
+      suggestedStopPct: 1.0,
+      source: 'local',
+    });
+  }
+
+  const orderWeight: Record<GeminiStrategyRow['signal'], number> = {
+    'BUY NOW': 0,
+    WATCH: 1,
+    HOLD: 2,
+    SELL: 3,
+  };
+  out.sort((a, b) => orderWeight[a.signal] - orderWeight[b.signal]);
+
+  return { rows: out, updatedAt: new Date().toISOString() };
 }
 
 // ---------- Authenticated Exchange Signing (Server-Side Only) ----------
@@ -987,6 +1187,55 @@ export async function placeRealBuyOrder(order: Order, acc: StoredExchangeAccount
   return { fillPrice: px, qty: order.perUsdt / px, exchangeOrderId: String(r?.[0]?.ordId || '') };
 }
 
+export async function placeRealLimitBuy(order: Order, acc: StoredExchangeAccount): Promise<string> {
+  if (!order.limitPrice || order.limitPrice <= 0) {
+    throw new Error('Limit price must be above 0');
+  }
+  const pair = toExchangePair(order.symbol, acc.exchange);
+  const qty = order.perUsdt / order.limitPrice;
+  if (acc.exchange === 'binance') {
+    const r = await signedBinance(acc, 'POST', '/api/v3/order', {
+      symbol: pair,
+      side: 'BUY',
+      type: 'LIMIT',
+      timeInForce: 'GTC',
+      quantity: qty.toFixed(6),
+      price: order.limitPrice.toPrecision(6),
+    });
+    return String(r.orderId);
+  }
+  if (acc.exchange === 'mexc') {
+    const r = await signedMexc(acc, 'POST', '/api/v3/order', {
+      symbol: pair,
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: qty.toFixed(6),
+      price: order.limitPrice.toPrecision(6),
+    });
+    return String(r.orderId);
+  }
+  if (acc.exchange === 'bybit') {
+    const r = await signedBybit(acc, 'POST', '/v5/order/create', {
+      category: 'spot',
+      symbol: pair,
+      side: 'Buy',
+      orderType: 'Limit',
+      qty: qty.toFixed(6),
+      price: order.limitPrice.toPrecision(6),
+    });
+    return String(r.orderId);
+  }
+  const r = await signedOkx(acc, 'POST', '/api/v5/trade/order', {
+    instId: pair,
+    tdMode: 'cash',
+    side: 'buy',
+    ordType: 'limit',
+    sz: qty.toFixed(6),
+    px: order.limitPrice.toPrecision(6),
+  });
+  return String(r?.[0]?.ordId || '');
+}
+
 export async function placeRealLimitSell(order: Order, acc: StoredExchangeAccount): Promise<string | null> {
   if (!order.targetPrice || order.qty <= 0) return null;
   const pair = toExchangePair(order.symbol, acc.exchange);
@@ -1038,35 +1287,143 @@ export async function placeRealLimitSell(order: Order, acc: StoredExchangeAccoun
   }
 }
 
-export async function cancelRealSellOrder(order: Order, acc: StoredExchangeAccount): Promise<void> {
-  if (!order.exchangeSellOrderId) return;
+async function placeRealMarketSell(order: Order, acc: StoredExchangeAccount): Promise<number | null> {
+  if (order.qty <= 0) return null;
+  const pair = toExchangePair(order.symbol, acc.exchange);
+  try {
+    if (acc.exchange === 'binance') {
+      const r = await signedBinance(acc, 'POST', '/api/v3/order', {
+        symbol: pair,
+        side: 'SELL',
+        type: 'MARKET',
+        quantity: order.qty.toFixed(6),
+      });
+      const eq = Number(r.executedQty || 0);
+      const cq = Number(r.cummulativeQuoteQty || 0);
+      return eq > 0 && cq > 0 ? cq / eq : order.nowPrice;
+    }
+    if (acc.exchange === 'mexc') {
+      await signedMexc(acc, 'POST', '/api/v3/order', {
+        symbol: pair,
+        side: 'SELL',
+        type: 'MARKET',
+        quantity: order.qty.toFixed(6),
+      });
+      return order.nowPrice;
+    }
+    if (acc.exchange === 'bybit') {
+      await signedBybit(acc, 'POST', '/v5/order/create', {
+        category: 'spot',
+        symbol: pair,
+        side: 'Sell',
+        orderType: 'Market',
+        qty: order.qty.toFixed(6),
+      });
+      return order.nowPrice;
+    }
+    await signedOkx(acc, 'POST', '/api/v5/trade/order', {
+      instId: pair,
+      tdMode: 'cash',
+      side: 'sell',
+      ordType: 'market',
+      sz: order.qty.toFixed(6),
+    });
+    return order.nowPrice;
+  } catch (err: any) {
+    addOrderNote(order, `Market sell warning: ${String(err?.message || err).slice(0, 90)}`);
+    return null;
+  }
+}
+
+async function cancelExchangeOrderById(
+  order: Order,
+  acc: StoredExchangeAccount,
+  remoteId: string | null
+): Promise<void> {
+  if (!remoteId) return;
   const pair = toExchangePair(order.symbol, acc.exchange);
   try {
     if (acc.exchange === 'binance') {
       await signedBinance(acc, 'DELETE', '/api/v3/order', {
         symbol: pair,
-        orderId: order.exchangeSellOrderId,
+        orderId: remoteId,
       });
     } else if (acc.exchange === 'mexc') {
       await signedMexc(acc, 'DELETE', '/api/v3/order', {
         symbol: pair,
-        orderId: order.exchangeSellOrderId,
+        orderId: remoteId,
       });
     } else if (acc.exchange === 'bybit') {
       await signedBybit(acc, 'POST', '/v5/order/cancel', {
         category: 'spot',
         symbol: pair,
-        orderId: order.exchangeSellOrderId,
+        orderId: remoteId,
       });
     } else if (acc.exchange === 'okx') {
       await signedOkx(acc, 'POST', '/api/v5/trade/cancel-order', {
         instId: pair,
-        ordId: order.exchangeSellOrderId,
+        ordId: remoteId,
       });
     }
   } catch (err: any) {
     addOrderNote(order, `Cancel on exchange note: ${String(err?.message || err).slice(0, 80)}`);
   }
+}
+
+export async function cancelRealSellOrder(order: Order, acc: StoredExchangeAccount): Promise<void> {
+  await cancelExchangeOrderById(order, acc, order.exchangeSellOrderId);
+}
+
+export async function cancelRealBuyOrder(order: Order, acc: StoredExchangeAccount): Promise<void> {
+  await cancelExchangeOrderById(order, acc, order.exchangeOrderId);
+}
+
+async function fetchExchangeOrderStatus(
+  order: Order,
+  acc: StoredExchangeAccount,
+  remoteId: string
+): Promise<{ status: string; avgPrice: number | null; executedQty: number }> {
+  const pair = toExchangePair(order.symbol, acc.exchange);
+  let status = 'NEW';
+  let avgPrice: number | null = null;
+  let executedQty = 0;
+
+  if (acc.exchange === 'binance') {
+    const r = await signedBinance(acc, 'GET', '/api/v3/order', {
+      symbol: pair,
+      orderId: remoteId,
+    });
+    status = String(r.status || '');
+    executedQty = Number(r.executedQty || 0);
+    const cq = Number(r.cummulativeQuoteQty || 0);
+    if (executedQty > 0 && cq > 0) avgPrice = cq / executedQty;
+  } else if (acc.exchange === 'mexc') {
+    const r = await signedMexc(acc, 'GET', '/api/v3/order', {
+      symbol: pair,
+      orderId: remoteId,
+    });
+    status = String(r.status || '');
+    executedQty = Number(r.executedQty || 0);
+  } else if (acc.exchange === 'bybit') {
+    const r = await signedBybit(acc, 'GET', '/v5/order/realtime', {
+      category: 'spot',
+      orderId: remoteId,
+    });
+    status = String(r?.list?.[0]?.orderStatus || '');
+    executedQty = Number(r?.list?.[0]?.cumExecQty || 0);
+    if (r?.list?.[0]?.avgPrice) avgPrice = Number(r.list[0].avgPrice);
+  } else if (acc.exchange === 'okx') {
+    const r = await signedOkx(
+      acc,
+      'GET',
+      `/api/v5/trade/order?instId=${pair}&ordId=${remoteId}`
+    );
+    status = String(r?.[0]?.state || '').toUpperCase();
+    executedQty = Number(r?.[0]?.accFillSz || 0);
+    if (r?.[0]?.avgPx) avgPrice = Number(r[0].avgPx);
+  }
+
+  return { status, avgPrice, executedQty };
 }
 
 /**
@@ -1096,66 +1453,100 @@ export async function reconcileOrderNow(
       const px = await fetchTickerPrice(acc.exchange, order.symbol, acc.testnet);
       order.nowPrice = px;
 
-      if (order.state === 'HOLDING' && order.exchangeSellOrderId) {
-        const pair = toExchangePair(order.symbol, acc.exchange);
-        let remoteStatus = 'NEW';
-        let avgExecPrice = order.targetPrice || px;
+      if (order.state === 'WAITING') {
+        if (order.entry === 'limit' && order.exchangeOrderId) {
+          const buyCheck = await fetchExchangeOrderStatus(order, acc, order.exchangeOrderId);
+          if (buyCheck.status === 'FILLED' || buyCheck.status === 'Filled') {
+            const fillPx = buyCheck.avgPrice || order.limitPrice || px;
+            order.buyPrice = fillPx;
+            order.buyTime = nowIso;
+            order.qty = buyCheck.executedQty > 0 ? buyCheck.executedQty : order.perUsdt / fillPx;
+            order.state = 'HOLDING';
+            order.targetPrice = fillPx * (1 + order.targetPct / 100);
+            addOrderNote(order, `REAL LIMIT BUY FILLED @ ${fillPx.toPrecision(6)}`);
+            order.exchangeSellOrderId = await placeRealLimitSell(order, acc);
+            if (order.exchangeSellOrderId) {
+              addOrderNote(
+                order,
+                `Auto-Sell Limit placed @ ${order.targetPrice.toPrecision(6)} (+${order.targetPct}%, ID ${order.exchangeSellOrderId})`
+              );
+            }
+          } else if (buyCheck.status === 'CANCELED' || buyCheck.status === 'CANCELLED') {
+            order.state = 'CANCELLED';
+            order.closedAt = nowIso;
+            const msg = `Exchange par Limit Buy order #${order.exchangeOrderId} cancel paya gaya.`;
+            order.lastCheckSummary = msg;
+            addOrderNote(order, msg);
+            return { statusLabel: 'Cancelled on Exchange', summary: msg };
+          } else {
+            const msg = `Waiting Real Limit Buy (${acc.exchange.toUpperCase()}): Live ${px.toPrecision(6)}, Limit ${order.limitPrice}.`;
+            order.lastCheckSummary = msg;
+            return { statusLabel: 'Waiting Limit Buy', summary: msg };
+          }
+        } else if (order.entry === 'signal') {
+          const klines = await fetchKlines(acc.exchange, order.symbol, timeframe, 60);
+          const r = computeRsi(klines.map((k) => k.close));
+          if (r !== null && r < order.rsiBelow) {
+            const fill = await placeRealBuyOrder(order, acc);
+            order.buyPrice = fill.fillPrice;
+            order.buyTime = nowIso;
+            order.qty = fill.qty;
+            order.exchangeOrderId = fill.exchangeOrderId;
+            order.state = 'HOLDING';
+            order.targetPrice = fill.fillPrice * (1 + order.targetPct / 100);
+            addOrderNote(order, `REAL SIGNAL BUY @ ${fill.fillPrice.toPrecision(6)} (RSI ${r.toFixed(1)})`);
+            order.exchangeSellOrderId = await placeRealLimitSell(order, acc);
+          } else {
+            const msg = `Waiting Signal (${timeframe} RSI < ${order.rsiBelow}): Live RSI ${r !== null ? r.toFixed(1) : '—'} · Price ${px.toPrecision(6)}.`;
+            order.lastCheckSummary = msg;
+            return { statusLabel: 'Waiting Signal', summary: msg };
+          }
+        }
+      }
 
-        if (acc.exchange === 'binance') {
-          const r = await signedBinance(acc, 'GET', '/api/v3/order', {
-            symbol: pair,
-            orderId: order.exchangeSellOrderId,
-          });
-          remoteStatus = String(r.status || '');
-          const eq = Number(r.executedQty || 0);
-          const cq = Number(r.cummulativeQuoteQty || 0);
-          if (eq > 0 && cq > 0) avgExecPrice = cq / eq;
-        } else if (acc.exchange === 'mexc') {
-          const r = await signedMexc(acc, 'GET', '/api/v3/order', {
-            symbol: pair,
-            orderId: order.exchangeSellOrderId,
-          });
-          remoteStatus = String(r.status || '');
-        } else if (acc.exchange === 'bybit') {
-          const r = await signedBybit(acc, 'GET', '/v5/order/realtime', {
-            category: 'spot',
-            orderId: order.exchangeSellOrderId,
-          });
-          remoteStatus = String(r?.list?.[0]?.orderStatus || '');
-          if (r?.list?.[0]?.avgPrice) avgExecPrice = Number(r.list[0].avgPrice);
-        } else if (acc.exchange === 'okx') {
-          const r = await signedOkx(
-            acc,
-            'GET',
-            `/api/v5/trade/order?instId=${pair}&ordId=${order.exchangeSellOrderId}`
-          );
-          remoteStatus = String(r?.[0]?.state || '').toUpperCase();
-          if (r?.[0]?.avgPx) avgExecPrice = Number(r[0].avgPx);
+      if (order.state === 'HOLDING') {
+        const stopPrice =
+          order.stopPct > 0 && order.buyPrice ? order.buyPrice * (1 - order.stopPct / 100) : 0;
+        if (stopPrice > 0 && px <= stopPrice) {
+          await cancelRealSellOrder(order, acc);
+          const exitPx = (await placeRealMarketSell(order, acc)) || px;
+          completeOrder(order, exitPx, 'REAL STOP LOSS HIT', onCompleted);
+          const msg = `Real Stop Loss (${order.stopPct}%) hit @ ${exitPx.toPrecision(6)} (${order.profitPct}%).`;
+          order.lastCheckSummary = msg;
+          return { statusLabel: 'Stop Loss Hit', summary: msg };
         }
 
-        if (remoteStatus === 'FILLED' || remoteStatus === 'Filled') {
-          completeOrder(order, avgExecPrice, 'REAL EXCHANGE TARGET HIT', onCompleted);
-          const msg = `Order Hit / Completed on ${acc.exchange.toUpperCase()} (${acc.label}) @ ${avgExecPrice.toPrecision(6)} (+${order.profitPct}%).`;
-          order.lastCheckSummary = msg;
-          return { statusLabel: 'Order Hit (Completed)', summary: msg };
+        if (!order.exchangeSellOrderId && order.targetPrice) {
+          order.exchangeSellOrderId = await placeRealLimitSell(order, acc);
         }
-        if (remoteStatus === 'CANCELED' || remoteStatus === 'CANCELLED') {
-          order.state = 'CANCELLED';
-          order.closedAt = nowIso;
-          const msg = `Exchange par order #${order.exchangeSellOrderId} cancel paya gaya.`;
-          order.lastCheckSummary = msg;
-          addOrderNote(order, msg);
-          return { statusLabel: 'Cancelled on Exchange', summary: msg };
+
+        if (order.exchangeSellOrderId) {
+          const sellCheck = await fetchExchangeOrderStatus(order, acc, order.exchangeSellOrderId);
+          const avgExecPrice = sellCheck.avgPrice || order.targetPrice || px;
+
+          if (sellCheck.status === 'FILLED' || sellCheck.status === 'Filled') {
+            completeOrder(order, avgExecPrice, 'REAL EXCHANGE TARGET HIT', onCompleted);
+            const msg = `Order Hit / Completed on ${acc.exchange.toUpperCase()} (${acc.label}) @ ${avgExecPrice.toPrecision(6)} (+${order.profitPct}%).`;
+            order.lastCheckSummary = msg;
+            return { statusLabel: 'Order Hit (Completed)', summary: msg };
+          }
+          if (sellCheck.status === 'CANCELED' || sellCheck.status === 'CANCELLED') {
+            order.state = 'CANCELLED';
+            order.closedAt = nowIso;
+            const msg = `Exchange par sell order #${order.exchangeSellOrderId} cancel paya gaya.`;
+            order.lastCheckSummary = msg;
+            addOrderNote(order, msg);
+            return { statusLabel: 'Cancelled on Exchange', summary: msg };
+          }
         }
 
         const pl = order.buyPrice ? ((px / order.buyPrice - 1) * 100).toFixed(2) : '0.00';
-        const msg = `Holding (${acc.exchange.toUpperCase()} · ${acc.apiKeyMask}): Live ${px.toPrecision(6)} (${pl}%), Target ${order.targetPrice?.toPrecision(6)}. Abhi hit nahi hua.`;
+        const msg = `Holding (${acc.exchange.toUpperCase()} · ${acc.apiKeyMask}): Live ${px.toPrecision(6)} (${pl}%), Auto-Sell @ ${order.targetPrice?.toPrecision(6)} (+${order.targetPct}%).`;
         order.lastCheckSummary = msg;
         addOrderNote(order, `Checked API: Holding (${pl}%)`);
-        return { statusLabel: 'Holding (Live API Verified)', summary: msg };
+        return { statusLabel: 'Holding (Auto-Sell Active)', summary: msg };
       }
 
-      // If WAITING or no sellOrderId yet
       const msg = `Real API (${acc.exchange.toUpperCase()} · ${acc.apiKeyMask}) checked: Live ${px.toPrecision(6)}, State: ${order.state}.`;
       order.lastCheckSummary = msg;
       return { statusLabel: order.state, summary: msg };

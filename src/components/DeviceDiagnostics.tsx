@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { Power, WifiOff, Download, Upload, Save } from 'lucide-react';
-import type { BotSettings, NetworkEvent, PowerEvent, PowerSession } from '../types';
+import type { BotSettings, NetworkEvent, OrderMode, PowerEvent, PowerSession } from '../types';
 
 interface Props {
+  mode: OrderMode;
   settings: BotSettings;
   powerSessions: PowerSession[];
   powerEvents: PowerEvent[];
@@ -32,6 +33,7 @@ const fmtDate = (iso: string | null) => {
 };
 
 export const DeviceDiagnostics: React.FC<Props> = ({
+  mode,
   settings,
   powerSessions,
   powerEvents,
@@ -219,7 +221,7 @@ export const DeviceDiagnostics: React.FC<Props> = ({
 
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800">
               <a
-                href="/api/backup/export"
+                href={`/api/backup/export?mode=${mode}`}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded transition-colors"
               >
                 <Download className="w-3.5 h-3.5" /> Download JSON Backup

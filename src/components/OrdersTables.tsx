@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { RefreshCw, Trash2, RotateCcw, XCircle, Check } from 'lucide-react';
-import type { Order } from '../types';
+import type { Order, OrderMode } from '../types';
 
 interface Props {
+  mode: OrderMode;
   orders: Order[];
   onUpdateTarget: (id: number, pct: number) => Promise<void>;
   onUpdateNow: (id: number) => Promise<void>;
@@ -35,6 +36,7 @@ const fmtDur = (a: string | null, b: string | null) => {
 };
 
 export const OrdersTables: React.FC<Props> = ({
+  mode,
   orders,
   onUpdateTarget,
   onUpdateNow,
@@ -49,13 +51,20 @@ export const OrdersTables: React.FC<Props> = ({
   const [bulkPct, setBulkPct] = useState('');
   const [inlinePct, setInlinePct] = useState<Record<number, string>>({});
   const [checkingIds, setCheckingIds] = useState<Record<number, boolean>>({});
+  const [exchangeFilter, setExchangeFilter] = useState<'all' | Order['exchange']>('all');
 
-  const openOrders = [...orders]
+  const visibleOrders =
+    exchangeFilter === 'all' ? orders : orders.filter((o) => o.exchange === exchangeFilter);
+
+  const byOldestFirst = (a: Order, b: Order) =>
+    Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id;
+
+  const openOrders = visibleOrders
     .filter((o) => o.state === 'WAITING' || o.state === 'HOLDING')
-    .reverse();
-  const historyOrders = [...orders]
+    .sort(byOldestFirst);
+  const historyOrders = visibleOrders
     .filter((o) => o.state === 'DONE' || o.state === 'CANCELLED')
-    .reverse();
+    .sort(byOldestFirst);
 
   const toggleOpen = (id: number) => {
     setSelectedOpen((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -81,14 +90,28 @@ export const OrdersTables: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              Open Orders <span className="font-mono text-xs text-slate-400 ml-1">({openOrders.length})</span>
+              {mode === 'real' ? 'Real Open Orders' : 'Demo Open Orders'}{' '}
+              <span className="font-mono text-xs text-slate-400 ml-1">({openOrders.length})</span>
             </h2>
             <p className="text-xs text-slate-400">
-              Real-time saved in bot_data.json · Har order ka Device status aur Update Now check yahan mojood hai
+              Real-time saved in {mode}_bot_data.json · Buy fill hote hi Auto-Sell limit target par lagta hai aur Buy Status &amp; Profit ek hi column mein show hota hai
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter Orders by Exchange"
+              value={exchangeFilter}
+              onChange={(e) => setExchangeFilter(e.target.value as 'all' | Order['exchange'])}
+              className="bg-[#0b0f14] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="all">All Exchanges ({orders.length})</option>
+              <option value="binance">Binance</option>
+              <option value="bybit">Bybit</option>
+              <option value="okx">OKX</option>
+              <option value="mexc">MEXC</option>
+            </select>
+
             <select
               onChange={(e) => {
                 const v = e.target.value;
@@ -150,18 +173,16 @@ export const OrdersTables: React.FC<Props> = ({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[1160px]">
+          <table className="w-full text-left border-collapse min-w-[1140px]">
             <thead>
               <tr className="border-b border-slate-800 bg-[#0e131a] text-[11px] font-semibold text-slate-400">
                 <th className="py-2.5 px-3 w-8"></th>
                 <th className="py-2.5 px-3">#</th>
                 <th className="py-2.5 px-3">Coin</th>
-                <th className="py-2.5 px-3">Exchange & API Key</th>
+                <th className="py-2.5 px-3">Exchange &amp; API Key</th>
                 <th className="py-2.5 px-3">State</th>
-                <th className="py-2.5 px-3 text-right">Buy / USDT</th>
-                <th className="py-2.5 px-3 text-right">Target % / Px</th>
-                <th className="py-2.5 px-3 text-right">Now / P&L</th>
-                <th className="py-2.5 px-3">Device & Update Now</th>
+                <th className="py-2.5 px-3">Buy Status &amp; Profit</th>
+                <th className="py-2.5 px-3">Device &amp; Update Now</th>
                 <th className="py-2.5 px-3">Last Check / Log</th>
                 <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
@@ -169,16 +190,31 @@ export const OrdersTables: React.FC<Props> = ({
             <tbody className="divide-y divide-slate-800/70 text-xs">
               {openOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-8 text-center text-slate-500">
-                    Abhi koi open order nahi hai. Upar "+ New Order" dabayein ya Bot Chat mein likhein.
+                  <td colSpan={9} className="py-8 text-center text-slate-500">
+                    Abhi {mode === 'real' ? 'Real' : 'Demo'} backend mein koi open order nahi hai. Upar &quot;+ New Order&quot; dabayein ya Bot Chat mein likhein.
                   </td>
                 </tr>
               ) : (
                 openOrders.map((o) => {
+                  const hasBuy = Boolean(o.buyPrice && o.buyPrice > 0);
+                  const hasNow = Boolean(o.nowPrice && o.nowPrice > 0);
                   const plPct =
-                    o.buyPrice && o.nowPrice ? ((o.nowPrice / o.buyPrice - 1) * 100) : null;
+                    hasBuy && hasNow ? ((o.nowPrice! / o.buyPrice!) - 1) * 100 : null;
+                  const plUsdt = plPct !== null ? (o.perUsdt * plPct) / 100 : null;
+                  const isPriceUp = hasBuy && hasNow ? o.nowPrice! >= o.buyPrice! : false;
+                  const limitGapPct =
+                    !hasBuy && o.entry === 'limit' && hasNow && o.limitPrice > 0
+                      ? ((o.nowPrice! / o.limitPrice) - 1) * 100
+                      : null;
                   const editVal = inlinePct[o.id] ?? String(o.targetPct);
                   const isChecking = Boolean(checkingIds[o.id]);
+
+                  const buyKindLabel =
+                    o.entry === 'limit'
+                      ? 'Limit Buy'
+                      : o.entry === 'signal'
+                      ? 'Signal Buy'
+                      : 'Market Buy';
 
                   return (
                     <tr
@@ -203,8 +239,13 @@ export const OrdersTables: React.FC<Props> = ({
                           {o.symbol}
                         </button>
                         <div className="text-[11px] text-slate-500">
-                          {o.entry} · {o.repeat ? 'repeat' : `${o.seq}/${o.total}`}
+                          {o.entry} · TF {o.timeframe || '15m'} · {o.repeat ? 'repeat' : `${o.seq}/${o.total}`}
                         </div>
+                        {o.strategyName && (
+                          <div className="text-[11px] text-sky-300/90 truncate max-w-[150px]" title={o.strategyName}>
+                            {o.strategyName}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="font-medium text-slate-200">
@@ -217,23 +258,54 @@ export const OrdersTables: React.FC<Props> = ({
                       <td className="py-2.5 px-3">
                         <span
                           className={`font-semibold ${
-                            o.state === 'HOLDING' ? 'text-sky-400' : 'text-amber-400'
+                            o.state === 'HOLDING' ? 'text-sky-400' : 'text-yellow-400'
                           }`}
                         >
                           {o.state}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono num">
-                        <div className="text-slate-200">
-                          {o.buyPrice ? o.buyPrice.toPrecision(6) : '—'}
+
+                      {/* UNIFIED BUY STATUS & PROFIT COLUMN */}
+                      <td className="py-2.5 px-3 font-mono num">
+                        <div className="text-slate-100">
+                          {hasBuy ? (
+                            <>
+                              <span className="text-slate-100 font-semibold">
+                                {buyKindLabel} @ {o.buyPrice!.toPrecision(6)}
+                              </span>
+                              <span className="text-slate-400"> · {o.perUsdt} USDT</span>
+                            </>
+                          ) : o.entry === 'limit' ? (
+                            <>
+                              <span className="text-yellow-400 font-semibold">
+                                Waiting Limit @ {o.limitPrice}
+                              </span>
+                              <span className="text-slate-400"> · {o.perUsdt} USDT</span>
+                            </>
+                          ) : o.entry === 'signal' ? (
+                            <>
+                              <span className="text-yellow-400 font-semibold">
+                                Waiting Signal (RSI &lt; {o.rsiBelow})
+                              </span>
+                              <span className="text-slate-400"> · {o.perUsdt} USDT</span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-yellow-400 font-semibold">
+                                Market Buy Pending
+                              </span>
+                              <span className="text-slate-400"> · {o.perUsdt} USDT</span>
+                            </>
+                          )}
                         </div>
-                        <div className="text-[11px] text-slate-500">{o.perUsdt} USDT</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono num">
-                        <div className="text-slate-200">
-                          {o.targetPct}% {o.targetPrice ? `(${o.targetPrice.toPrecision(6)})` : ''}
-                        </div>
-                        <div className="flex items-center justify-end gap-1 mt-1">
+
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px]">
+                          <span className="text-slate-300">
+                            Auto-Sell +{o.targetPct}%{o.targetPrice ? ` @ ${o.targetPrice.toPrecision(6)}` : ''}
+                          </span>
+                          {o.exchangeSellOrderId && (
+                            <span className="text-sky-400">(API Sell Active)</span>
+                          )}
                           <input
                             type="number"
                             step="any"
@@ -241,7 +313,7 @@ export const OrdersTables: React.FC<Props> = ({
                             onChange={(e) =>
                               setInlinePct((prev) => ({ ...prev, [o.id]: e.target.value }))
                             }
-                            className="w-16 bg-[#0b0f14] border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-right text-slate-100"
+                            className="w-14 bg-[#0b0f14] border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-right text-slate-100"
                           />
                           <button
                             type="button"
@@ -252,21 +324,32 @@ export const OrdersTables: React.FC<Props> = ({
                             <Check className="w-3 h-3" />
                           </button>
                         </div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono num">
-                        <div className="text-slate-200">
-                          {o.nowPrice ? o.nowPrice.toPrecision(6) : '—'}
-                        </div>
-                        <div
-                          className={`text-[11px] font-semibold ${
-                            plPct === null
-                              ? 'text-slate-500'
-                              : plPct >= 0
-                              ? 'text-emerald-400'
-                              : 'text-rose-400'
-                          }`}
-                        >
-                          {plPct === null ? '—' : `${plPct >= 0 ? '+' : ''}${plPct.toFixed(2)}%`}
+
+                        <div className="text-[11px] mt-1">
+                          {plPct !== null && plUsdt !== null ? (
+                            <>
+                              <span className="text-slate-400">
+                                Live {o.nowPrice!.toPrecision(6)}
+                              </span>
+                              <span className="text-slate-600 mx-1.5">·</span>
+                              <span
+                                className={`font-bold ${
+                                  isPriceUp ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {isPriceUp ? '+' : '-'}
+                                {Math.abs(plPct).toFixed(2)}% ({isPriceUp ? '+' : '-'}
+                                {Math.abs(plUsdt).toFixed(2)} USDT)
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-yellow-400 font-semibold">
+                              Live {hasNow ? o.nowPrice!.toPrecision(6) : '—'}
+                              {limitGapPct !== null
+                                ? ` · ${limitGapPct >= 0 ? '+' : ''}${limitGapPct.toFixed(2)}% vs Limit (Waiting Hit)`
+                                : ' · Waiting Buy Fill'}
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -299,7 +382,7 @@ export const OrdersTables: React.FC<Props> = ({
                         </div>
                       </td>
 
-                      <td className="py-2.5 px-3 max-w-[260px]">
+                      <td className="py-2.5 px-3 max-w-[240px]">
                         <div className="text-slate-200 truncate" title={o.lastCheckSummary}>
                           {o.lastCheckSummary || o.notes.at(-1) || '—'}
                         </div>
@@ -331,10 +414,11 @@ export const OrdersTables: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              Order History <span className="font-mono text-xs text-slate-400 ml-1">({historyOrders.length})</span>
+              {mode === 'real' ? 'Real Order History' : 'Demo Order History'}{' '}
+              <span className="font-mono text-xs text-slate-400 ml-1">({historyOrders.length})</span>
             </h2>
             <p className="text-xs text-slate-400">
-              Completed aur Cancelled orders (Delete ya Reorder karne par storage turant update hoti hai)
+              Completed aur Cancelled orders (Delete ya Reorder karne par {mode}_bot_data.json turant update hoti hai)
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -371,16 +455,15 @@ export const OrdersTables: React.FC<Props> = ({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[1120px]">
+          <table className="w-full text-left border-collapse min-w-[1080px]">
             <thead>
               <tr className="border-b border-slate-800 bg-[#0e131a] text-[11px] font-semibold text-slate-400">
                 <th className="py-2.5 px-3 w-8"></th>
                 <th className="py-2.5 px-3">#</th>
                 <th className="py-2.5 px-3">Coin</th>
-                <th className="py-2.5 px-3">Exchange & Key</th>
+                <th className="py-2.5 px-3">Exchange &amp; Key</th>
                 <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3 text-right">Buy → Exit</th>
-                <th className="py-2.5 px-3 text-right">Profit % / USDT</th>
+                <th className="py-2.5 px-3">Buy &amp; Profit Summary</th>
                 <th className="py-2.5 px-3">Device Memory</th>
                 <th className="py-2.5 px-3">Started / Closed</th>
                 <th className="py-2.5 px-3 text-right">Action</th>
@@ -389,8 +472,8 @@ export const OrdersTables: React.FC<Props> = ({
             <tbody className="divide-y divide-slate-800/70 text-xs">
               {historyOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-8 text-center text-slate-500">
-                    Abhi history khali hai.
+                  <td colSpan={9} className="py-8 text-center text-slate-500">
+                    Abhi {mode === 'real' ? 'Real' : 'Demo'} history khali hai.
                   </td>
                 </tr>
               ) : (
@@ -407,7 +490,12 @@ export const OrdersTables: React.FC<Props> = ({
                         />
                       </td>
                       <td className="py-2.5 px-3 font-mono num text-slate-400">{o.id}</td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-100">{o.symbol}</td>
+                      <td className="py-2.5 px-3">
+                        <div className="font-semibold text-slate-100">{o.symbol}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          TF {o.timeframe || '15m'}{o.strategyName ? ` · ${o.strategyName}` : ''}
+                        </div>
+                      </td>
                       <td className="py-2.5 px-3">
                         <div className="text-slate-200">{o.exchange.toUpperCase()} · {o.accountLabel}</div>
                         <div className="text-[11px] font-mono text-slate-500">
@@ -419,19 +507,33 @@ export const OrdersTables: React.FC<Props> = ({
                           {isDone ? 'Complete' : 'Cancelled'}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono num text-slate-300">
-                        {o.buyPrice ? o.buyPrice.toPrecision(6) : '—'} →{' '}
-                        {o.exitPrice ? o.exitPrice.toPrecision(6) : '—'}
+
+                      {/* UNIFIED BUY & PROFIT SUMMARY COLUMN */}
+                      <td className="py-2.5 px-3 font-mono num">
+                        <div className="text-slate-200">
+                          {o.buyPrice ? `Buy ${o.buyPrice.toPrecision(6)}` : 'Not Filled'} →{' '}
+                          {o.exitPrice ? `Sell ${o.exitPrice.toPrecision(6)}` : '—'}
+                          <span className="text-slate-500"> · {o.perUsdt} USDT</span>
+                        </div>
+                        <div className="text-[11px] mt-0.5">
+                          {isDone && o.profitPct !== null ? (
+                            <span
+                              className={
+                                o.profitPct >= 0
+                                  ? 'text-emerald-400 font-semibold'
+                                  : 'text-rose-400 font-semibold'
+                              }
+                            >
+                              Profit: {o.profitPct >= 0 ? '+' : ''}
+                              {o.profitPct}% ({o.profitUsdt !== null && o.profitUsdt >= 0 ? '+' : ''}
+                              {o.profitUsdt} USDT)
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Target was +{o.targetPct}% · Cancelled</span>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono num">
-                        {isDone && o.profitPct !== null ? (
-                          <span className={o.profitPct >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                            {o.profitPct >= 0 ? '+' : ''}{o.profitPct}% ({o.profitUsdt !== null && o.profitUsdt >= 0 ? '+' : ''}{o.profitUsdt} USDT)
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">—</span>
-                        )}
-                      </td>
+
                       <td className="py-2.5 px-3">
                         <span className={o.deviceStatus === 'PC Off' ? 'text-amber-400' : 'text-slate-300'}>
                           {o.deviceStatus}

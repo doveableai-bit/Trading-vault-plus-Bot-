@@ -8,6 +8,7 @@ import type {
   ExchangeId,
   NetworkEvent,
   Order,
+  OrderMode,
   PowerEvent,
   PowerSession,
   WatchItem,
@@ -20,7 +21,7 @@ export interface StoredExchangeAccount extends ExchangeAccount {
 }
 
 export interface PendingChatAction {
-  kind: 'entry' | 'price' | 'profit' | 'buy' | 'cancel' | 'watch';
+  kind: 'entry' | 'price' | 'profit' | 'buy' | 'cancel' | 'watch' | 'api_key_flow';
   symbol?: string;
   accountId?: string;
   perUsdt?: number;
@@ -31,9 +32,22 @@ export interface PendingChatAction {
   trades?: number;
   orderId?: number;
   held?: boolean;
+  // Safe non-secret metadata for chat API key add/change flow
+  apiFlow?: {
+    action: 'add' | 'update_key' | 'update_secret' | 'update_both';
+    step: 'need_account_name' | 'need_credentials' | 'confirm';
+    exchange: ExchangeId;
+    targetAccountId?: string;
+    accountLabel?: string;
+    maskedKeyPreview?: string;
+    hasNewKey?: boolean;
+    hasNewSecret?: boolean;
+    hasNewPassphrase?: boolean;
+  };
 }
 
 export interface BotDatabase {
+  mode: OrderMode;
   nextOrderId: number;
   nextChatId: number;
   nextWatchId: number;
@@ -50,8 +64,17 @@ export interface BotDatabase {
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-export const DB_FILE = path.join(DATA_DIR, 'bot_data.json');
-export const BACKUP_FILE = path.join(DATA_DIR, 'bot_data.backup.json');
+const LEGACY_DB_FILE = path.join(DATA_DIR, 'bot_data.json');
+
+export const DB_FILES: Record<OrderMode, string> = {
+  demo: path.join(DATA_DIR, 'demo_bot_data.json'),
+  real: path.join(DATA_DIR, 'real_bot_data.json'),
+};
+
+export const BACKUP_FILES: Record<OrderMode, string> = {
+  demo: path.join(DATA_DIR, 'demo_bot_data.backup.json'),
+  real: path.join(DATA_DIR, 'real_bot_data.backup.json'),
+};
 
 const DEFAULT_SETTINGS: BotSettings = {
   deviceName: 'Windows Laptop',
@@ -64,7 +87,7 @@ const DEFAULT_SETTINGS: BotSettings = {
   ntfyTopic: '',
 };
 
-function defaultAccounts(nowIso: string): StoredExchangeAccount[] {
+function defaultDemoAccounts(nowIso: string): StoredExchangeAccount[] {
   return [
     {
       id: 'acc_binance_demo',
@@ -133,19 +156,23 @@ function defaultAccounts(nowIso: string): StoredExchangeAccount[] {
   ];
 }
 
-function createEmptyDb(): BotDatabase {
+function createEmptyDb(mode: OrderMode): BotDatabase {
   const nowIso = new Date().toISOString();
   return {
+    mode,
     nextOrderId: 1,
     nextChatId: 2,
     nextWatchId: 1,
-    accounts: defaultAccounts(nowIso),
+    accounts: mode === 'demo' ? defaultDemoAccounts(nowIso) : [],
     orders: [],
     chat: [
       {
         id: 1,
         who: 'bot',
-        text: 'TradeVault Bot ready hai. Har order, update, delete, device power cycle aur network log real-time local disk (bot_data.json) mein save hota hai. Help ke liye "help" likhein.',
+        text:
+          mode === 'demo'
+            ? 'Demo Trade Backend ready hai (demo_bot_data.json). Yahan aap paper demo accounts aur demo orders alag save kar sakte hain.'
+            : 'Real Trade Backend ready hai (real_bot_data.json). Yahan real Exchange API Keys attach karke live market/limit buy aur auto-sell orders execute kar sakte hain.',
         timestamp: nowIso,
       },
     ],
@@ -159,9 +186,24 @@ function createEmptyDb(): BotDatabase {
   };
 }
 
-let db: BotDatabase = createEmptyDb();
-let currentSessionId: string | null = null;
-let lastDiskSize = 0;
+const dbs: Record<OrderMode, BotDatabase> = {
+  demo: createEmptyDb('demo'),
+  real: createEmptyDb('real'),
+};
+
+const currentSessionIds: Record<OrderMode, string | null> = {
+  demo: null,
+  real: null,
+};
+
+const lastDiskSizes: Record<OrderMode, number> = {
+  demo: 0,
+  real: 0,
+};
+
+export function normalizeMode(raw: unknown): OrderMode {
+  return raw === 'real' ? 'real' : 'demo';
+}
 
 export function maskApiKey(key: string): string {
   const clean = key.trim();
@@ -187,17 +229,20 @@ export function sanitizeAccount(a: StoredExchangeAccount): ExchangeAccount {
   };
 }
 
-export function saveDbImmediate(): void {
+export function saveDbImmediate(mode: OrderMode = 'demo'): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
+  const db = dbs[mode];
   db.lastSavedAt = new Date().toISOString();
   const payload = JSON.stringify(db, null, 2);
-  const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
+  const dbFile = DB_FILES[mode];
+  const backupFile = BACKUP_FILES[mode];
+  const tmpFile = `${dbFile}.${process.pid}.tmp`;
   fs.writeFileSync(tmpFile, payload, 'utf8');
-  fs.renameSync(tmpFile, DB_FILE);
-  fs.writeFileSync(BACKUP_FILE, payload, 'utf8');
-  lastDiskSize = Buffer.byteLength(payload, 'utf8');
+  fs.renameSync(tmpFile, dbFile);
+  fs.writeFileSync(backupFile, payload, 'utf8');
+  lastDiskSizes[mode] = Buffer.byteLength(payload, 'utf8');
 }
 
 function tryReadJson(filePath: string): Partial<BotDatabase> | null {
@@ -212,10 +257,12 @@ function tryReadJson(filePath: string): Partial<BotDatabase> | null {
 }
 
 export function applyPowerOffEvent(
+  mode: OrderMode,
   offAtIso: string,
   onAtIso: string,
   reason: string
 ): PowerEvent {
+  const db = dbs[mode];
   const offMs = Date.parse(offAtIso) || Date.now();
   const onMs = Date.parse(onAtIso) || Date.now();
   const durationSec = Math.max(1, Math.round((onMs - offMs) / 1000));
@@ -251,50 +298,63 @@ export function applyPowerOffEvent(
   return event;
 }
 
-export function initStorage(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  const loaded = tryReadJson(DB_FILE) ?? tryReadJson(BACKUP_FILE);
-  const fresh = createEmptyDb();
+function hydrateDbFromLoaded(mode: OrderMode, loaded: Partial<BotDatabase> | null): BotDatabase {
+  const fresh = createEmptyDb(mode);
+  if (!loaded) return fresh;
 
-  if (loaded) {
-    db = {
-      ...fresh,
-      ...loaded,
-      settings: { ...DEFAULT_SETTINGS, ...(loaded.settings || {}) },
-      accounts: Array.isArray(loaded.accounts) && loaded.accounts.length > 0
-        ? loaded.accounts
-        : fresh.accounts,
-      orders: Array.isArray(loaded.orders) ? loaded.orders : [],
-      chat: Array.isArray(loaded.chat) && loaded.chat.length > 0 ? loaded.chat : fresh.chat,
-      watches: Array.isArray(loaded.watches) ? loaded.watches : [],
-      powerSessions: Array.isArray(loaded.powerSessions) ? loaded.powerSessions : [],
-      powerEvents: Array.isArray(loaded.powerEvents) ? loaded.powerEvents : [],
-      networkEvents: Array.isArray(loaded.networkEvents) ? loaded.networkEvents : [],
-      nextOrderId: Math.max(
-        loaded.nextOrderId || 1,
-        (Array.isArray(loaded.orders) ? Math.max(0, ...loaded.orders.map(o => o.id)) : 0) + 1
-      ),
-      nextChatId: Math.max(
-        loaded.nextChatId || 2,
-        (Array.isArray(loaded.chat) ? Math.max(0, ...loaded.chat.map(c => c.id)) : 1) + 1
-      ),
-      nextWatchId: loaded.nextWatchId || 1,
-    };
-    const seenChatIds = new Set<number>();
-    db.chat = db.chat.map((c) => {
-      if (seenChatIds.has(c.id)) {
-        const nextId = db.nextChatId++;
-        seenChatIds.add(nextId);
-        return { ...c, id: nextId };
-      }
-      seenChatIds.add(c.id);
-      return c;
-    });
-  } else {
-    db = fresh;
-  }
+  const filteredAccounts = Array.isArray(loaded.accounts)
+    ? loaded.accounts.filter((a) => a.mode === mode)
+    : [];
+  const filteredOrders = Array.isArray(loaded.orders)
+    ? loaded.orders.filter((o) => o.mode === mode)
+    : [];
+
+  const hydrated: BotDatabase = {
+    ...fresh,
+    ...loaded,
+    mode,
+    settings: { ...DEFAULT_SETTINGS, ...(loaded.settings || {}) },
+    accounts:
+      filteredAccounts.length > 0
+        ? filteredAccounts
+        : mode === 'demo'
+        ? fresh.accounts
+        : [],
+    orders: filteredOrders,
+    chat: Array.isArray(loaded.chat) && loaded.chat.length > 0 ? loaded.chat : fresh.chat,
+    watches: Array.isArray(loaded.watches) ? loaded.watches : [],
+    powerSessions: Array.isArray(loaded.powerSessions) ? loaded.powerSessions : [],
+    powerEvents: Array.isArray(loaded.powerEvents) ? loaded.powerEvents : [],
+    networkEvents: Array.isArray(loaded.networkEvents) ? loaded.networkEvents : [],
+    nextOrderId: Math.max(
+      loaded.nextOrderId || 1,
+      (filteredOrders.length ? Math.max(0, ...filteredOrders.map((o) => o.id)) : 0) + 1
+    ),
+    nextChatId: Math.max(
+      loaded.nextChatId || 2,
+      (Array.isArray(loaded.chat) ? Math.max(0, ...loaded.chat.map((c) => c.id)) : 1) + 1
+    ),
+    nextWatchId: loaded.nextWatchId || 1,
+  };
+
+  const seenChatIds = new Set<number>();
+  hydrated.chat = hydrated.chat.map((c) => {
+    if (seenChatIds.has(c.id)) {
+      const nextId = hydrated.nextChatId++;
+      seenChatIds.add(nextId);
+      return { ...c, id: nextId };
+    }
+    seenChatIds.add(c.id);
+    return c;
+  });
+
+  return hydrated;
+}
+
+function initSingleMode(mode: OrderMode, legacyFallback: Partial<BotDatabase> | null): void {
+  const loaded = tryReadJson(DB_FILES[mode]) ?? tryReadJson(BACKUP_FILES[mode]) ?? legacyFallback;
+  const db = hydrateDbFromLoaded(mode, loaded);
+  dbs[mode] = db;
 
   const nowIso = new Date().toISOString();
   const prevSession = db.powerSessions.at(-1);
@@ -305,6 +365,7 @@ export function initStorage(): void {
       prevSession.status = prevSession.status === 'clean_off' ? 'clean_off' : 'unexpected_off';
       prevSession.endedAt = prevSession.endedAt || prevSession.lastHeartbeatAt || nowIso;
       const ev = applyPowerOffEvent(
+        mode,
         prevSession.endedAt,
         nowIso,
         prevSession.status === 'unexpected_off'
@@ -313,8 +374,9 @@ export function initStorage(): void {
       );
       if (ev.affectedOrderIds.length > 0) {
         addChat(
+          mode,
           'bot',
-          `⚠️ Device Restart Detect: Laptop/Bot ${formatShortTime(ev.offAt)} par off hua tha aur ${formatShortTime(ev.onAt)} par dubara on hua. ${ev.affectedOrderIds.length} open order(s) (#${ev.affectedOrderIds.join(', #')}) par "PC Off" mark ho gaya hai. "Update Now" dabakar live status check kar sakte hain.`,
+          `⚠️ [${mode.toUpperCase()}] Device Restart Detect: Laptop/Bot ${formatShortTime(ev.offAt)} par off hua tha aur ${formatShortTime(ev.onAt)} par dubara on hua. ${ev.affectedOrderIds.length} open order(s) (#${ev.affectedOrderIds.join(', #')}) par "PC Off" mark ho gaya hai. "Update Now" dabakar live status check kar sakte hain.`,
           true
         );
       }
@@ -329,31 +391,43 @@ export function initStorage(): void {
     lastHeartbeatAt: nowIso,
     status: 'active',
   };
-  currentSessionId = newSession.id;
+  currentSessionIds[mode] = newSession.id;
   db.powerSessions = [...db.powerSessions, newSession].slice(-100);
-  saveDbImmediate();
+  saveDbImmediate(mode);
 }
 
-export function getDb(): BotDatabase {
-  return db;
+export function initStorage(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const hasSplitFiles = fs.existsSync(DB_FILES.demo) || fs.existsSync(DB_FILES.real);
+  const legacy = !hasSplitFiles ? tryReadJson(LEGACY_DB_FILE) : null;
+
+  initSingleMode('demo', legacy);
+  initSingleMode('real', legacy);
 }
 
-export function getCurrentSession(): PowerSession | null {
-  return db.powerSessions.find((s) => s.id === currentSessionId) || db.powerSessions.at(-1) || null;
+export function getDb(mode: OrderMode = 'demo'): BotDatabase {
+  return dbs[mode];
 }
 
-export function touchHeartbeat(deviceName?: string): void {
+export function getCurrentSession(mode: OrderMode = 'demo'): PowerSession | null {
+  const db = dbs[mode];
+  return db.powerSessions.find((s) => s.id === currentSessionIds[mode]) || db.powerSessions.at(-1) || null;
+}
+
+export function touchHeartbeat(mode: OrderMode = 'demo', deviceName?: string): void {
+  const db = dbs[mode];
   const nowIso = new Date().toISOString();
   if (deviceName && deviceName.trim()) {
     db.settings.deviceName = deviceName.trim().slice(0, 48);
   }
-  const sess = getCurrentSession();
+  const sess = getCurrentSession(mode);
   if (sess && sess.status === 'active') {
     const prevMs = Date.parse(sess.lastHeartbeatAt) || Date.now();
     const gapSec = Math.round((Date.now() - prevMs) / 1000);
     if (gapSec > 60) {
-      // Laptop likely slept / hibernated while process stayed alive
-      applyPowerOffEvent(sess.lastHeartbeatAt, nowIso, 'Laptop sleep / hibernation gap detected');
+      applyPowerOffEvent(mode, sess.lastHeartbeatAt, nowIso, 'Laptop sleep / hibernation gap detected');
     }
     sess.lastHeartbeatAt = nowIso;
     sess.deviceName = db.settings.deviceName;
@@ -362,70 +436,82 @@ export function touchHeartbeat(deviceName?: string): void {
 
 export function markCleanShutdown(): void {
   const nowIso = new Date().toISOString();
-  const sess = getCurrentSession();
-  if (sess && sess.status === 'active') {
-    sess.status = 'clean_off';
-    sess.endedAt = nowIso;
-    sess.lastHeartbeatAt = nowIso;
-  }
-  try {
-    saveDbImmediate();
-  } catch {
-    // ignore on exit
+  for (const mode of ['demo', 'real'] as OrderMode[]) {
+    const sess = getCurrentSession(mode);
+    if (sess && sess.status === 'active') {
+      sess.status = 'clean_off';
+      sess.endedAt = nowIso;
+      sess.lastHeartbeatAt = nowIso;
+    }
+    try {
+      saveDbImmediate(mode);
+    } catch {
+      // ignore on exit
+    }
   }
 }
 
-export function recordNetworkDown(endpoint: string, errorMsg: string): void {
-  const openEv = db.networkEvents.find((n) => n.status === 'down');
-  if (openEv) return;
+export function recordNetworkDown(endpoint: string, errorMsg: string, targetMode?: OrderMode): void {
+  const modes: OrderMode[] = targetMode ? [targetMode] : ['demo', 'real'];
   const nowIso = new Date().toISOString();
-  const ev: NetworkEvent = {
-    id: `net_${crypto.randomUUID().slice(0, 8)}`,
-    status: 'down',
-    startedAt: nowIso,
-    resolvedAt: null,
-    durationSec: null,
-    error: errorMsg.slice(0, 180),
-    endpoint,
-  };
-  db.networkEvents = [...db.networkEvents, ev].slice(-200);
-  for (const order of db.orders) {
-    if (order.state === 'WAITING' || order.state === 'HOLDING') {
-      order.networkIssuesDuringOrder = (order.networkIssuesDuringOrder || 0) + 1;
-      order.notes = [
-        ...order.notes,
-        `${formatShortTime(nowIso)} Network error: ${errorMsg.slice(0, 80)}`,
-      ].slice(-30);
+  for (const mode of modes) {
+    const db = dbs[mode];
+    const openEv = db.networkEvents.find((n) => n.status === 'down');
+    if (openEv) continue;
+    const ev: NetworkEvent = {
+      id: `net_${crypto.randomUUID().slice(0, 8)}`,
+      status: 'down',
+      startedAt: nowIso,
+      resolvedAt: null,
+      durationSec: null,
+      error: errorMsg.slice(0, 180),
+      endpoint,
+    };
+    db.networkEvents = [...db.networkEvents, ev].slice(-200);
+    for (const order of db.orders) {
+      if (order.state === 'WAITING' || order.state === 'HOLDING') {
+        order.networkIssuesDuringOrder = (order.networkIssuesDuringOrder || 0) + 1;
+        order.notes = [
+          ...order.notes,
+          `${formatShortTime(nowIso)} Network error: ${errorMsg.slice(0, 80)}`,
+        ].slice(-30);
+      }
     }
+    saveDbImmediate(mode);
   }
-  saveDbImmediate();
 }
 
-export function recordNetworkRestored(): void {
-  const openEv = db.networkEvents.find((n) => n.status === 'down');
-  if (!openEv) return;
+export function recordNetworkRestored(targetMode?: OrderMode): void {
+  const modes: OrderMode[] = targetMode ? [targetMode] : ['demo', 'real'];
   const nowIso = new Date().toISOString();
-  const startMs = Date.parse(openEv.startedAt) || Date.now();
-  openEv.status = 'restored';
-  openEv.resolvedAt = nowIso;
-  openEv.durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
-  for (const order of db.orders) {
-    if (order.state === 'WAITING' || order.state === 'HOLDING') {
-      order.notes = [
-        ...order.notes,
-        `${formatShortTime(nowIso)} Network restored (${openEv.durationSec}s outage)`,
-      ].slice(-30);
+  for (const mode of modes) {
+    const db = dbs[mode];
+    const openEv = db.networkEvents.find((n) => n.status === 'down');
+    if (!openEv) continue;
+    const startMs = Date.parse(openEv.startedAt) || Date.now();
+    openEv.status = 'restored';
+    openEv.resolvedAt = nowIso;
+    openEv.durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
+    for (const order of db.orders) {
+      if (order.state === 'WAITING' || order.state === 'HOLDING') {
+        order.notes = [
+          ...order.notes,
+          `${formatShortTime(nowIso)} Network restored (${openEv.durationSec}s outage)`,
+        ].slice(-30);
+      }
     }
+    saveDbImmediate(mode);
   }
-  saveDbImmediate();
 }
 
 export function addChat(
+  mode: OrderMode,
   who: 'me' | 'bot',
   text: string,
   alert = false,
   chartSym: string | null = null
 ): ChatMessage {
+  const db = dbs[mode];
   const msg: ChatMessage = {
     id: db.nextChatId++,
     who,
@@ -443,28 +529,40 @@ export function addOrderNote(order: Order, message: string): void {
   order.notes = [...order.notes, `${stamp} ${message}`].slice(-30);
 }
 
-export function getStorageInfo() {
-  if (!lastDiskSize && fs.existsSync(DB_FILE)) {
-    lastDiskSize = fs.statSync(DB_FILE).size;
+export function getStorageInfo(mode: OrderMode = 'demo') {
+  const db = dbs[mode];
+  const dbFile = DB_FILES[mode];
+  if (!lastDiskSizes[mode] && fs.existsSync(dbFile)) {
+    lastDiskSizes[mode] = fs.statSync(dbFile).size;
   }
   return {
-    filePath: DB_FILE,
+    filePath: dbFile,
     lastSavedAt: db.lastSavedAt,
-    sizeBytes: lastDiskSize,
+    sizeBytes: lastDiskSizes[mode],
     totalOrdersEver: db.orders.length,
   };
 }
 
-export function resolveAccount(accountId?: string, exchange?: ExchangeId): StoredExchangeAccount {
+export function resolveAccount(
+  mode: OrderMode,
+  accountId?: string,
+  exchange?: ExchangeId
+): StoredExchangeAccount {
+  const db = dbs[mode];
   if (accountId) {
-    const found = db.accounts.find((a) => a.id === accountId);
+    const found = db.accounts.find((a) => a.id === accountId && a.mode === mode);
     if (found) return found;
   }
   if (exchange) {
-    const found = db.accounts.find((a) => a.exchange === exchange);
+    const found = db.accounts.find((a) => a.exchange === exchange && a.mode === mode);
     if (found) return found;
   }
-  return db.accounts[0];
+  if (db.accounts.length > 0) return db.accounts[0];
+  throw new Error(
+    mode === 'real'
+      ? 'Real Trade mode mein abhi koi Exchange API Key attach nahi hai. Pehle "Accounts & Keys" mein Real Exchange API Key add karein.'
+      : 'Demo mode mein koi demo account maujood nahi hai.'
+  );
 }
 
 export function formatShortTime(iso: string): string {
@@ -482,7 +580,7 @@ export function formatShortTime(iso: string): string {
   }
 }
 
-export function importDbBackup(rawJson: unknown): void {
+export function importDbBackup(mode: OrderMode, rawJson: unknown): void {
   if (!rawJson || typeof rawJson !== 'object') {
     throw new Error('Invalid backup JSON');
   }
@@ -490,14 +588,6 @@ export function importDbBackup(rawJson: unknown): void {
   if (!Array.isArray(parsed.orders) || !Array.isArray(parsed.accounts)) {
     throw new Error('Backup file must contain orders and accounts arrays');
   }
-  const fresh = createEmptyDb();
-  db = {
-    ...fresh,
-    ...parsed,
-    settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
-    nextOrderId: parsed.nextOrderId || Math.max(0, ...parsed.orders.map((o) => o.id)) + 1,
-    nextChatId: parsed.nextChatId || (Array.isArray(parsed.chat) ? Math.max(0, ...parsed.chat.map((c) => c.id)) + 1 : 2),
-    nextWatchId: parsed.nextWatchId || 1,
-  };
-  saveDbImmediate();
+  dbs[mode] = hydrateDbFromLoaded(mode, parsed);
+  saveDbImmediate(mode);
 }
